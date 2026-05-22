@@ -1,6 +1,7 @@
 use crate::agent::AgentStatus;
 use crate::agent::registry::AgentMetadata;
 use crate::agent::registry::AgentRegistry;
+use crate::agent::registry::SpawnReservation;
 use crate::agent::role::DEFAULT_ROLE_NAME;
 use crate::agent::role::resolve_role_config;
 use crate::agent::status::is_final;
@@ -218,7 +219,9 @@ impl AgentControl {
         options: SpawnAgentOptions,
     ) -> CodexResult<LiveAgent> {
         let state = self.upgrade()?;
-        let mut reservation = self.state.reserve_spawn_slot(config.agent_max_threads)?;
+        let mut reservation = self
+            .reserve_spawn_slot_after_reaping_finalized_agents(config.agent_max_threads)
+            .await?;
         let inherited_shell_snapshot = self
             .inherited_shell_snapshot_for_source(&state, session_source.as_ref())
             .await;
@@ -586,7 +589,9 @@ impl AgentControl {
         }
         let state = self.upgrade()?;
         let state_db_ctx = state.state_db();
-        let mut reservation = self.state.reserve_spawn_slot(config.agent_max_threads)?;
+        let mut reservation = self
+            .reserve_spawn_slot_after_reaping_finalized_agents(config.agent_max_threads)
+            .await?;
         let (session_source, agent_metadata) = match session_source {
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id,
@@ -743,6 +748,56 @@ impl AgentControl {
     pub(crate) async fn interrupt_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
         let state = self.upgrade()?;
         state.send_op(agent_id, Op::Interrupt).await
+    }
+
+    async fn reserve_spawn_slot_after_reaping_finalized_agents(
+        &self,
+        max_threads: Option<usize>,
+    ) -> CodexResult<SpawnReservation> {
+        match self.state.reserve_spawn_slot(max_threads) {
+            Ok(reservation) => Ok(reservation),
+            Err(CodexErr::AgentLimitReached { max_threads }) => {
+                self.close_finalized_leaf_agents().await?;
+                self.state.reserve_spawn_slot(Some(max_threads))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) async fn close_finalized_leaf_agents(&self) -> CodexResult<usize> {
+        let state = self.upgrade()?;
+        let mut closed_count = 0usize;
+        loop {
+            let mut closed_this_pass = false;
+            for metadata in self.state.live_agents() {
+                let Some(agent_id) = metadata.agent_id else {
+                    continue;
+                };
+                let Ok(thread) = state.get_thread(agent_id).await else {
+                    self.state.release_spawned_thread(agent_id);
+                    closed_count += 1;
+                    closed_this_pass = true;
+                    continue;
+                };
+                if !is_final(&thread.agent_status().await) {
+                    continue;
+                }
+                if !self
+                    .live_thread_spawn_descendants(agent_id)
+                    .await?
+                    .is_empty()
+                {
+                    continue;
+                }
+                self.close_agent(agent_id).await?;
+                closed_count += 1;
+                closed_this_pass = true;
+            }
+            if !closed_this_pass {
+                break;
+            }
+        }
+        Ok(closed_count)
     }
 
     async fn handle_thread_request_result(

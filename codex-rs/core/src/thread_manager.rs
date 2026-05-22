@@ -902,6 +902,10 @@ impl ThreadManager {
         AgentControl::new(Arc::downgrade(&self.state))
     }
 
+    pub async fn close_finalized_leaf_agents(&self) -> CodexResult<usize> {
+        self.agent_control().close_finalized_leaf_agents().await
+    }
+
     #[cfg(test)]
     pub(crate) fn captured_ops(&self) -> Vec<(ThreadId, Op)> {
         self.state

@@ -9,6 +9,7 @@ use crate::session_prefix::format_subagent_notification_message;
 use crate::thread_manager::thread_store_from_config;
 use crate::tools::context::ToolOutput;
 use crate::tools::handlers::multi_agents_v2::CloseAgentHandler as CloseAgentHandlerV2;
+use crate::tools::handlers::multi_agents_v2::CloseCompletedAgentsHandler as CloseCompletedAgentsHandlerV2;
 use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
@@ -169,6 +170,11 @@ struct ListedAgentResult {
     agent_name: String,
     agent_status: serde_json::Value,
     last_task_message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloseCompletedAgentsResult {
+    closed_count: usize,
 }
 
 #[tokio::test]
@@ -1584,6 +1590,101 @@ async fn multi_agent_v2_list_agents_returns_completed_status_and_last_task_messa
         Some("inspect this repo")
     );
     assert_eq!(success, Some(true));
+}
+
+#[tokio::test]
+async fn multi_agent_v2_close_completed_agents_closes_finalized_leaves() {
+    let (mut session, mut turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let root = manager
+        .start_thread((*turn.config).clone())
+        .await
+        .expect("root thread should start");
+    session.services.agent_control = manager.agent_control();
+    session.conversation_id = root.thread_id;
+    let mut config = (*turn.config).clone();
+    let _ = config.features.enable(Feature::MultiAgentV2);
+    turn.config = Arc::new(config);
+
+    let session = Arc::new(session);
+    let turn = Arc::new(turn);
+    let mut agent_ids = Vec::new();
+    for task_name in ["first", "second"] {
+        SpawnAgentHandlerV2::default()
+            .handle(invocation(
+                session.clone(),
+                turn.clone(),
+                "spawn_agent",
+                function_payload(json!({
+                    "message": "inspect this repo",
+                    "task_name": task_name
+                })),
+            ))
+            .await
+            .expect("spawn_agent should succeed");
+        let agent_id = session
+            .services
+            .agent_control
+            .resolve_agent_reference(session.conversation_id, &turn.session_source, task_name)
+            .await
+            .expect("worker path should resolve");
+        agent_ids.push(agent_id);
+    }
+    for agent_id in agent_ids {
+        let child_thread = manager
+            .get_thread(agent_id)
+            .await
+            .expect("child thread should exist");
+        let child_turn = child_thread.codex.session.new_default_turn().await;
+        child_thread
+            .codex
+            .session
+            .send_event(
+                child_turn.as_ref(),
+                EventMsg::TurnComplete(TurnCompleteEvent {
+                    turn_id: child_turn.sub_id.clone(),
+                    last_agent_message: Some("done".to_string()),
+                    completed_at: None,
+                    duration_ms: None,
+                    time_to_first_token_ms: None,
+                }),
+            )
+            .await;
+    }
+
+    let output = CloseCompletedAgentsHandlerV2
+        .handle(invocation(
+            session.clone(),
+            turn.clone(),
+            "close_completed_agents",
+            function_payload(json!({})),
+        ))
+        .await
+        .expect("close_completed_agents should succeed");
+    let (content, success) = expect_text_output(output);
+    let result: CloseCompletedAgentsResult =
+        serde_json::from_str(&content).expect("close_completed_agents result should be json");
+    assert_eq!(result.closed_count, 2);
+    assert_eq!(success, Some(true));
+
+    let output = ListAgentsHandlerV2
+        .handle(invocation(
+            session,
+            turn,
+            "list_agents",
+            function_payload(json!({})),
+        ))
+        .await
+        .expect("list_agents should succeed");
+    let (content, _) = expect_text_output(output);
+    let result: ListAgentsResult =
+        serde_json::from_str(&content).expect("list_agents result should be json");
+    let agent_names = result
+        .agents
+        .iter()
+        .map(|agent| agent.agent_name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(agent_names, vec!["/root"]);
 }
 
 #[tokio::test]

@@ -313,6 +313,28 @@ pub fn create_close_agent_tool_v2() -> ToolSpec {
     })
 }
 
+pub fn create_close_completed_agents_tool() -> ToolSpec {
+    ToolSpec::Function(ResponsesApiTool {
+        name: "close_completed_agents".to_string(),
+        description: "Close every live spawned agent in a final status that has no live descendants, and return how many agents were closed. Uses the same close path as close_agent. Does not close running or interrupted agents."
+            .to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::object(BTreeMap::new(), /*required*/ None, Some(false.into())),
+        output_schema: Some(json!({
+            "type": "object",
+            "properties": {
+                "closed_count": {
+                    "type": "integer",
+                    "minimum": 0
+                }
+            },
+            "required": ["closed_count"],
+            "additionalProperties": false
+        })),
+    })
+}
+
 fn agent_status_output_schema() -> Value {
     json!({
         "oneOf": [

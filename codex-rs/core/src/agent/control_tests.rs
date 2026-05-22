@@ -63,6 +63,28 @@ fn text_input(text: &str) -> Op {
     .into()
 }
 
+async fn mark_thread_completed(manager: &ThreadManager, thread_id: ThreadId, message: &str) {
+    let thread = manager
+        .get_thread(thread_id)
+        .await
+        .expect("thread should exist");
+    let turn = thread.codex.session.new_default_turn().await;
+    thread
+        .codex
+        .session
+        .send_event(
+            turn.as_ref(),
+            EventMsg::TurnComplete(TurnCompleteEvent {
+                turn_id: turn.sub_id.clone(),
+                last_agent_message: Some(message.to_string()),
+                completed_at: None,
+                duration_ms: None,
+                time_to_first_token_ms: None,
+            }),
+        )
+        .await;
+}
+
 fn assistant_message(text: &str, phase: Option<MessagePhase>) -> ResponseItem {
     ResponseItem::Message {
         id: None,
@@ -1303,6 +1325,146 @@ async fn spawn_agent_releases_slot_after_shutdown() {
         .shutdown_live_agent(second_agent_id)
         .await
         .expect("shutdown agent");
+}
+
+#[tokio::test]
+async fn spawn_agent_reclaims_finalized_leaf_agent_when_limit_reached() {
+    let max_threads = 1usize;
+    let (_home, config) = test_config_with_cli_overrides(vec![(
+        "agents.max_threads".to_string(),
+        TomlValue::Integer(max_threads as i64),
+    )])
+    .await;
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        std::sync::Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let control = manager.agent_control();
+
+    let first_agent_id = control
+        .spawn_agent(
+            config.clone(),
+            text_input("hello"),
+            /*session_source*/ None,
+        )
+        .await
+        .expect("spawn_agent should succeed");
+    mark_thread_completed(&manager, first_agent_id, "done").await;
+    assert_eq!(
+        control.get_status(first_agent_id).await,
+        AgentStatus::Completed(Some("done".to_string()))
+    );
+
+    let second_agent_id = control
+        .spawn_agent(
+            config.clone(),
+            text_input("hello again"),
+            /*session_source*/ None,
+        )
+        .await
+        .expect("spawn_agent should reclaim finalized leaf agents before failing");
+    assert_eq!(
+        control.get_status(first_agent_id).await,
+        AgentStatus::NotFound
+    );
+
+    let _ = control
+        .shutdown_live_agent(second_agent_id)
+        .await
+        .expect("shutdown agent");
+}
+
+#[tokio::test]
+async fn spawn_agent_does_not_reclaim_finalized_parent_with_live_descendant() {
+    let max_threads = 2usize;
+    let (_home, config) = test_config_with_cli_overrides(vec![(
+        "agents.max_threads".to_string(),
+        TomlValue::Integer(max_threads as i64),
+    )])
+    .await;
+    let manager = ThreadManager::with_models_provider_home_and_state_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        std::sync::Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        init_state_db(&config).await,
+    );
+    let control = manager.agent_control();
+
+    let root_thread_id = manager
+        .start_thread(config.clone())
+        .await
+        .expect("start thread")
+        .thread_id;
+    let child_agent_id = control
+        .spawn_agent(
+            config.clone(),
+            text_input("hello child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: root_thread_id,
+                depth: 1,
+                agent_path: Some(AgentPath::root().join("child").expect("child path")),
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("child spawn should succeed");
+    let grandchild_agent_id = control
+        .spawn_agent(
+            config.clone(),
+            text_input("hello grandchild"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: child_agent_id,
+                depth: 2,
+                agent_path: Some(
+                    AgentPath::root()
+                        .join("child")
+                        .expect("child path")
+                        .join("grandchild")
+                        .expect("grandchild path"),
+                ),
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect("grandchild spawn should succeed");
+    mark_thread_completed(&manager, child_agent_id, "child done").await;
+
+    let err = control
+        .spawn_agent(
+            config.clone(),
+            text_input("hello other child"),
+            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: root_thread_id,
+                depth: 1,
+                agent_path: Some(AgentPath::root().join("other").expect("other path")),
+                agent_nickname: None,
+                agent_role: Some("explorer".to_string()),
+            })),
+        )
+        .await
+        .expect_err("finalized parent with a live descendant should still count");
+    let CodexErr::AgentLimitReached { max_threads } = err else {
+        panic!("expected CodexErr::AgentLimitReached");
+    };
+    assert_eq!(max_threads, 2);
+    assert_ne!(
+        control.get_status(grandchild_agent_id).await,
+        AgentStatus::NotFound
+    );
+
+    let _ = control
+        .close_agent(child_agent_id)
+        .await
+        .expect("child close should shut down descendant");
+    let _ = control
+        .shutdown_live_agent(root_thread_id)
+        .await
+        .expect("root shutdown should succeed");
 }
 
 #[tokio::test]

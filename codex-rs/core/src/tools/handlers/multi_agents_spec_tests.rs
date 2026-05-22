@@ -367,3 +367,32 @@ fn list_agents_tool_status_schema_includes_interrupted() {
         ])
     );
 }
+
+#[test]
+fn close_completed_agents_tool_returns_closed_count() {
+    let ToolSpec::Function(ResponsesApiTool {
+        name,
+        parameters,
+        output_schema,
+        ..
+    }) = create_close_completed_agents_tool()
+    else {
+        panic!("close_completed_agents should be a function tool");
+    };
+
+    assert_eq!(name, "close_completed_agents");
+    assert_eq!(
+        parameters.schema_type,
+        Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Object))
+    );
+    assert!(
+        parameters
+            .properties
+            .as_ref()
+            .is_some_and(std::collections::BTreeMap::is_empty)
+    );
+    assert_eq!(
+        output_schema.expect("close_completed_agents output schema")["required"],
+        json!(["closed_count"])
+    );
+}

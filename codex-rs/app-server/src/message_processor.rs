@@ -984,6 +984,9 @@ impl MessageProcessor {
                     .thread_unsubscribe(&request_id, params)
                     .await
             }
+            ClientRequest::AgentCloseCompleted { params: _, .. } => {
+                self.thread_processor.agent_close_completed().await
+            }
             ClientRequest::ThreadResume { params, .. } => {
                 self.thread_processor
                     .thread_resume(

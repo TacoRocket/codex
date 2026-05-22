@@ -407,6 +407,17 @@ impl ThreadRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn agent_close_completed(
+        &self,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let closed_count = self
+            .thread_manager
+            .close_finalized_leaf_agents()
+            .await
+            .map_err(|err| core_thread_write_error("close completed agents", err))?;
+        Ok(Some(AgentCloseCompletedResponse { closed_count }.into()))
+    }
+
     pub(crate) async fn thread_resume(
         &self,
         request_id: ConnectionRequestId,

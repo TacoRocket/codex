@@ -739,6 +739,7 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         "followup_task",
         "wait_agent",
         "close_agent",
+        "close_completed_agents",
         "list_agents",
     ]);
     v2.assert_visible_lacks(&["send_input", "resume_agent"]);
@@ -830,6 +831,7 @@ async fn multi_agent_v2_can_use_configured_tool_namespace() {
         "followup_task",
         "wait_agent",
         "close_agent",
+        "close_completed_agents",
         "list_agents",
     ] {
         namespaced.assert_visible_lacks(&[tool_name]);
@@ -904,6 +906,7 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
         "followup_task",
         "wait_agent",
         "close_agent",
+        "close_completed_agents",
         "list_agents",
     ] {
         assert!(
